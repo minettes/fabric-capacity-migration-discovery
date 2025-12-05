@@ -26,6 +26,15 @@
 .PARAMETER GenerateHtmlReport
     Generate an HTML summary report with charts. Defaults to $true.
 
+.PARAMETER ConfigFile
+    Path to JSON configuration file containing authentication and settings. 
+    Parameters from config file will be used as defaults and can be overridden by command line parameters.
+
+.PARAMETER KeyVaultName
+    Azure Key Vault name containing service principal credentials. 
+    Expects secrets named 'sp-client-id' and 'sp-client-secret' by default.
+    Secret names can be customized in the config file.
+
 .EXAMPLE
     .\Discover-CapacityMigration.ps1 -OutputPath "C:\Reports"
     
@@ -35,6 +44,21 @@
     .\Discover-CapacityMigration.ps1 -TenantId "xxx-xxx" -ServicePrincipalId "yyy-yyy" -ServicePrincipalSecret "zzz"
     
     Non-interactive authentication using service principal.
+
+.EXAMPLE
+    .\Discover-CapacityMigration.ps1 -ConfigFile ".\config.json"
+    
+    Use configuration from config.json file for authentication and settings.
+
+.EXAMPLE
+    .\Discover-CapacityMigration.ps1 -KeyVaultName "my-keyvault" -TenantId "xxx-xxx"
+    
+    Retrieve service principal credentials from Azure Key Vault.
+
+.EXAMPLE
+    .\Discover-CapacityMigration.ps1 -ConfigFile ".\config.json" -KeyVaultName "my-keyvault"
+    
+    Use config file with Key Vault for secure credential storage.
 
 .NOTES
     Author: Microsoft Fabric Migration Tool
@@ -57,8 +81,165 @@ param(
     [string]$ServicePrincipalSecret,
     
     [Parameter(Mandatory=$false)]
-    [bool]$GenerateHtmlReport = $true
+    [bool]$GenerateHtmlReport = $true,
+    
+    [Parameter(Mandatory=$false)]
+    [string]$ConfigFile,
+    
+    [Parameter(Mandatory=$false)]
+    [string]$KeyVaultName
 )
+
+# ============================================================================
+# CONFIGURATION LOADING
+# ============================================================================
+
+# Load configuration from JSON file if specified
+if ($ConfigFile -and (Test-Path $ConfigFile)) {
+    Write-Host "Loading configuration from: $ConfigFile" -ForegroundColor Yellow
+    try {
+        $config = Get-Content $ConfigFile | ConvertFrom-Json
+        
+        # Override parameters with config file values if not explicitly provided
+        if (-not $TenantId -and $config.authentication.tenantId) {
+            $TenantId = $config.authentication.tenantId
+        }
+        if (-not $ServicePrincipalId -and $config.authentication.servicePrincipalId) {
+            $ServicePrincipalId = $config.authentication.servicePrincipalId
+        }
+        if (-not $ServicePrincipalSecret -and $config.authentication.servicePrincipalSecret) {
+            $ServicePrincipalSecret = $config.authentication.servicePrincipalSecret
+        }
+        if (-not $KeyVaultName -and $config.authentication.keyVault.name) {
+            $KeyVaultName = $config.authentication.keyVault.name
+        }
+        if ($OutputPath -eq "." -and $config.settings.outputPath) {
+            $OutputPath = $config.settings.outputPath
+        }
+        if ($config.settings.generateHtmlReport -ne $null) {
+            $GenerateHtmlReport = $config.settings.generateHtmlReport
+        }
+        
+        Write-Host "✓ Configuration loaded successfully" -ForegroundColor Green
+    }
+    catch {
+        Write-Host "✗ Error loading configuration: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "Continuing with command line parameters..." -ForegroundColor Yellow
+    }
+}
+elseif ($ConfigFile) {
+    Write-Host "⚠️  Config file not found: $ConfigFile" -ForegroundColor Yellow
+    Write-Host "Continuing with command line parameters..." -ForegroundColor Yellow
+}
+
+# ============================================================================
+# KEY VAULT CREDENTIAL RETRIEVAL
+# ============================================================================
+
+# If Key Vault is specified, retrieve credentials from there
+if ($KeyVaultName -and (-not $ServicePrincipalId -or -not $ServicePrincipalSecret)) {
+    Write-Host "Retrieving credentials from Key Vault: $KeyVaultName" -ForegroundColor Yellow
+    
+    try {
+        # Check if Azure CLI is available
+        $azCliCheck = Get-Command az -ErrorAction SilentlyContinue
+        if (-not $azCliCheck) {
+            throw "Azure CLI (az) is not installed or not in PATH. Please install Azure CLI: https://docs.microsoft.com/en-us/cli/azure/install-azure-cli"
+        }
+        
+        Write-Host "  ✓ Azure CLI found" -ForegroundColor Gray
+        
+        # Check if already logged in to Azure CLI
+        Write-Host "  Checking Azure CLI authentication..." -ForegroundColor Gray
+        $azAccount = az account show 2>$null | ConvertFrom-Json
+        
+        if (-not $azAccount) {
+            Write-Host "  Logging in to Azure CLI..." -ForegroundColor Gray
+            if ($TenantId) {
+                $loginResult = az login --tenant $TenantId 2>&1
+            } else {
+                $loginResult = az login 2>&1
+            }
+            
+            if ($LASTEXITCODE -ne 0) {
+                throw "Azure CLI login failed: $loginResult"
+            }
+            Write-Host "  ✓ Logged in to Azure CLI" -ForegroundColor Green
+        } else {
+            Write-Host "  ✓ Already authenticated with Azure CLI (Account: $($azAccount.user.name))" -ForegroundColor Gray
+        }
+        
+        # Determine secret names from config or use defaults
+        $spIdSecretName = "sp-client-id"
+        $spSecretName = "sp-client-secret"
+        
+        if ($config -and $config.authentication.keyVault) {
+            if ($config.authentication.keyVault.servicePrincipalIdSecretName) {
+                $spIdSecretName = $config.authentication.keyVault.servicePrincipalIdSecretName
+            }
+            if ($config.authentication.keyVault.servicePrincipalSecretName) {
+                $spSecretName = $config.authentication.keyVault.servicePrincipalSecretName
+            }
+        }
+        
+        # Retrieve Service Principal ID if not provided
+        if (-not $ServicePrincipalId) {
+            Write-Host "  Retrieving Service Principal ID from secret: $spIdSecretName" -ForegroundColor Gray
+            try {
+                $spIdResult = az keyvault secret show --vault-name $KeyVaultName --name $spIdSecretName --query "value" --output tsv 2>&1
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to retrieve secret '$spIdSecretName': $spIdResult"
+                }
+                $ServicePrincipalId = $spIdResult.Trim()
+                Write-Host "  ✓ Service Principal ID retrieved" -ForegroundColor Gray
+            }
+            catch {
+                throw "Failed to retrieve Service Principal ID from Key Vault secret '$spIdSecretName': $($_.Exception.Message)"
+            }
+        }
+        
+        # Retrieve Service Principal Secret if not provided
+        if (-not $ServicePrincipalSecret) {
+            Write-Host "  Retrieving Service Principal Secret from secret: $spSecretName" -ForegroundColor Gray
+            try {
+                $spSecretResult = az keyvault secret show --vault-name $KeyVaultName --name $spSecretName --query "value" --output tsv 2>&1
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to retrieve secret '$spSecretName': $spSecretResult"
+                }
+                $ServicePrincipalSecret = $spSecretResult.Trim()
+                Write-Host "  ✓ Service Principal Secret retrieved" -ForegroundColor Gray
+            }
+            catch {
+                throw "Failed to retrieve Service Principal Secret from Key Vault secret '$spSecretName': $($_.Exception.Message)"
+            }
+        }
+        
+        Write-Host "✓ Credentials retrieved from Key Vault successfully" -ForegroundColor Green
+    }
+    catch {
+        Write-Host "✗ Error retrieving credentials from Key Vault: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "" -ForegroundColor Red
+        Write-Host "Troubleshooting steps:" -ForegroundColor Yellow
+        Write-Host "1. Install Azure CLI: https://docs.microsoft.com/en-us/cli/azure/install-azure-cli" -ForegroundColor Yellow
+        Write-Host "2. Run: az login" -ForegroundColor Yellow
+        Write-Host "3. Ensure you have access to Key Vault '$KeyVaultName'" -ForegroundColor Yellow
+        Write-Host "4. Verify the secrets '$spIdSecretName' and '$spSecretName' exist in the Key Vault" -ForegroundColor Yellow
+        Write-Host "5. Run: az keyvault secret list --vault-name $KeyVaultName" -ForegroundColor Yellow
+        Write-Host ""
+        
+        # Fall back to legacy config values if available
+        if ($config -and $config.authentication._legacy -and $config.authentication._legacy.servicePrincipalId) {
+            Write-Host "Falling back to legacy configuration values..." -ForegroundColor Yellow
+            $ServicePrincipalId = $config.authentication._legacy.servicePrincipalId
+            if ($config.authentication._legacy.servicePrincipalSecret) {
+                $ServicePrincipalSecret = $config.authentication._legacy.servicePrincipalSecret
+            }
+            Write-Host "✓ Using legacy configuration" -ForegroundColor Green
+        } else {
+            exit 1
+        }
+    }
+}
 
 # ============================================================================
 # INITIALIZATION
@@ -101,11 +282,16 @@ Write-Host "Authenticating to Power BI..." -ForegroundColor Yellow
 
 try {
     if ($ServicePrincipalId -and $ServicePrincipalSecret) {
+        # Service Principal authentication requires TenantId
+        if (-not $TenantId) {
+            throw "TenantId is required when using Service Principal authentication"
+        }
+        
         # Service Principal authentication
         $securePassword = ConvertTo-SecureString $ServicePrincipalSecret -AsPlainText -Force
         $credential = New-Object System.Management.Automation.PSCredential($ServicePrincipalId, $securePassword)
         
-        Connect-PowerBIServiceAccount -ServicePrincipal -Credential $credential -TenantId $TenantId
+        Connect-PowerBIServiceAccount -ServicePrincipal -Credential $credential -Tenant $TenantId
         Write-Host "✓ Connected using Service Principal" -ForegroundColor Green
     }
     else {
